@@ -4,8 +4,12 @@ import { checkInByQuery, createDraftEvent, registerForEvent, updateTicketStatus 
 import { loadState, resetState, saveState } from './storage';
 import type { AppState, AppTab, Category, EventItem, Ticket, TicketStatus } from './types';
 import {
+  eventPhaseLabel,
+  eventPhaseTone,
+  formatEventDateParts,
   formatPrice,
   formatTimeRange,
+  getEventPhase,
   initials,
   isPastEvent,
   statusLabel,
@@ -15,6 +19,8 @@ import {
 
 type DateFilter = 'all' | 'today' | 'week' | 'past';
 type NoticeTone = 'success' | 'warning' | 'danger';
+type StatusTone = NoticeTone | 'neutral';
+type PaymentProvider = 'stars' | 'sbp' | 'yookassa';
 
 type TelegramWebApp = {
   expand?: () => void;
@@ -38,11 +44,29 @@ declare global {
 }
 
 const tabs: Array<{ id: AppTab; label: string; icon: string }> = [
-  { id: 'events', label: 'Афиша', icon: 'cal' },
-  { id: 'tickets', label: 'Билеты', icon: 'qr' },
-  { id: 'checkin', label: 'Check-in', icon: 'scan' },
-  { id: 'organizer', label: 'Орг', icon: 'list' },
+  { id: 'events', label: 'Афиша', icon: '01' },
+  { id: 'tickets', label: 'Билеты', icon: '02' },
+  { id: 'checkin', label: 'Check-in', icon: '03' },
+  { id: 'organizer', label: 'Орг', icon: '04' },
 ];
+
+const paymentMethods: Record<PaymentProvider, { label: string; note: string; production: string }> = {
+  stars: {
+    label: 'Telegram Stars',
+    note: 'Для цифровых товаров: invoice в XTR, без provider_token.',
+    production: 'Backend вызывает Bot API createInvoiceLink/sendInvoice, хранит telegram_payment_charge_id и умеет refundStarPayment.',
+  },
+  sbp: {
+    label: 'СБП',
+    note: 'Для рублей: redirect/QR через банк или агрегатора, срок оплаты обычно ограничен.',
+    production: 'Backend создает payment_method_data.type=sbp, принимает webhook и сверяет paid/canceled.',
+  },
+  yookassa: {
+    label: 'ЮKassa',
+    note: 'Для карт, СБП и SberPay через hosted checkout или API confirmation_url.',
+    production: 'Backend создает платеж с idempotence key, receipt, return_url и обрабатывает webhooks.',
+  },
+};
 
 const dateFilters: Array<{ id: DateFilter; label: string }> = [
   { id: 'all', label: 'Все' },
@@ -95,12 +119,44 @@ const filterEvents = (events: EventItem[], dateFilter: DateFilter, category: Cat
   });
 };
 
+const getAgendaStats = (events: EventItem[]) => {
+  const now = Date.now();
+  const week = now + 7 * 24 * 60 * 60 * 1000;
+
+  return {
+    today: events.filter((event) => new Date(event.startsAt).toDateString() === new Date().toDateString()).length,
+    week: events.filter((event) => {
+      const start = new Date(event.startsAt).getTime();
+      return start >= now && start <= week;
+    }).length,
+    live: events.filter((event) => {
+      const phase = getEventPhase(event);
+      return phase === 'live' || phase === 'starting';
+    }).length,
+  };
+};
+
+const isEventClosedForRegistration = (event: EventItem) => {
+  const phase = getEventPhase(event);
+  return phase === 'draft' || phase === 'canceled' || phase === 'ended';
+};
+
+const eventStatus = (event: EventItem, guestsCount: number) => {
+  if (guestsCount >= event.capacity) {
+    return { label: 'SOLD OUT / МЕСТ НЕТ', tone: 'danger' as const };
+  }
+
+  const phase = getEventPhase(event);
+  return { label: eventPhaseLabel(phase), tone: eventPhaseTone(phase) };
+};
+
 function App() {
   const [appState, setAppState] = useState<AppState>(() => loadState());
   const [activeTab, setActiveTab] = useState<AppTab>('events');
   const [selectedEventId, setSelectedEventId] = useState(appState.events[0]?.id ?? '');
   const [dateFilter, setDateFilter] = useState<DateFilter>('all');
   const [categoryFilter, setCategoryFilter] = useState<Category | 'All'>('All');
+  const [paymentProvider, setPaymentProvider] = useState<PaymentProvider>('stars');
 
   useEffect(() => {
     applyTelegramTheme();
@@ -137,11 +193,11 @@ function App() {
     <div className="app">
       <header className="topbar">
         <div>
-          <p className="meta-label">Telegram Mini App</p>
-          <h1>Event Companion</h1>
+          <p className="meta-label">City pass / Telegram</p>
+          <h1>ГОРОД / СЕГОДНЯ</h1>
         </div>
-        <button className="ghost-button" type="button" onClick={handleResetDemo}>
-          Reset
+        <button className="ghost-button" type="button" onClick={() => setActiveTab('tickets')}>
+          МОИ БИЛЕТЫ →
         </button>
       </header>
 
@@ -156,6 +212,8 @@ function App() {
             onCategoryChange={setCategoryFilter}
             onDateChange={setDateFilter}
             onOpenTicket={() => setActiveTab('tickets')}
+            paymentProvider={paymentProvider}
+            onPaymentProviderChange={setPaymentProvider}
             onRegister={async (payload) => {
               const nextState = await registerForEvent(appState, payload);
               setStateFromApi(nextState);
@@ -192,10 +250,18 @@ function App() {
             appState={appState}
             selectedEvent={selectedEvent}
             onCreateDraft={async (title) => setStateFromApi(await createDraftEvent(appState, title))}
+            onReset={handleResetDemo}
             onSelectEvent={setSelectedEventId}
             onStatusChange={async (ticketId, status) =>
               setStateFromApi(await updateTicketStatus(appState, ticketId, status))
             }
+          />
+        )}
+
+        {activeTab === 'settings' && (
+          <SettingsScreen
+            paymentProvider={paymentProvider}
+            onPaymentProviderChange={setPaymentProvider}
           />
         )}
       </main>
@@ -226,8 +292,10 @@ function EventsScreen({
   onCategoryChange,
   onDateChange,
   onOpenTicket,
+  onPaymentProviderChange,
   onRegister,
   onSelectEvent,
+  paymentProvider,
 }: {
   appState: AppState;
   categoryFilter: Category | 'All';
@@ -237,6 +305,7 @@ function EventsScreen({
   onCategoryChange: (category: Category | 'All') => void;
   onDateChange: (filter: DateFilter) => void;
   onOpenTicket: () => void;
+  onPaymentProviderChange: (provider: PaymentProvider) => void;
   onRegister: (payload: {
     eventId: string;
     guestName: string;
@@ -244,15 +313,31 @@ function EventsScreen({
     answer: string;
   }) => Promise<void>;
   onSelectEvent: (eventId: string) => void;
+  paymentProvider: PaymentProvider;
 }) {
+  const featuredEvent =
+    appState.events.find((event) => {
+      const phase = getEventPhase(event);
+      return phase === 'live' || phase === 'starting' || phase === 'upcoming';
+    }) ?? appState.events[0];
+  const agendaStats = getAgendaStats(appState.events);
+
   return (
     <section className="screen stack">
       <div className="screen-title">
         <div>
-          <h2>Афиша</h2>
-          <p>Выберите событие, зарегистрируйтесь и получите билет.</p>
+          <h2>ВЫБРАНО РЕДАКЦИЕЙ</h2>
+          <p>{agendaStats.live} в эфире · {agendaStats.week} на этой неделе</p>
         </div>
       </div>
+
+      {featuredEvent && (
+        <AgendaHero
+          event={featuredEvent}
+          guestsCount={getEventTickets(appState.tickets, featuredEvent.id).length}
+          onSelect={() => onSelectEvent(featuredEvent.id)}
+        />
+      )}
 
       <FilterRail
         categoryFilter={categoryFilter}
@@ -261,23 +346,34 @@ function EventsScreen({
         onDateChange={onDateChange}
       />
 
-      <div className="event-list">
-        {events.map((event) => (
-          <EventCard
-            event={event}
-            guestsCount={getEventTickets(appState.tickets, event.id).length}
-            isSelected={event.id === selectedEvent?.id}
-            key={event.id}
-            onSelect={() => onSelectEvent(event.id)}
-          />
-        ))}
+      <div className="section-rule">
+        <h3>НА ЭТОЙ НЕДЕЛЕ</h3>
+        <span>{String(events.length).padStart(2, '0')} СОБЫТИЙ</span>
       </div>
+
+      {events.length ? (
+        <div className="event-list">
+          {events.map((event) => (
+            <EventCard
+              event={event}
+              guestsCount={getEventTickets(appState.tickets, event.id).length}
+              isSelected={event.id === selectedEvent?.id}
+              key={event.id}
+              onSelect={() => onSelectEvent(event.id)}
+            />
+          ))}
+        </div>
+      ) : (
+        <EmptyState title="В подборке пусто" text="Смените дату или категорию, чтобы увидеть события." />
+      )}
 
       {selectedEvent && (
         <EventDetail
           event={selectedEvent}
+          paymentProvider={paymentProvider}
           tickets={appState.tickets}
           onOpenTicket={onOpenTicket}
+          onPaymentProviderChange={onPaymentProviderChange}
           onRegister={onRegister}
         />
       )}
@@ -326,6 +422,45 @@ function FilterRail({
   );
 }
 
+function AgendaHero({
+  event,
+  guestsCount,
+  onSelect,
+}: {
+  event: EventItem;
+  guestsCount: number;
+  onSelect: () => void;
+}) {
+  const date = formatEventDateParts(event);
+  const displayStatus = eventStatus(event, guestsCount);
+
+  return (
+    <section className={`agenda-hero ${categoryClass[event.category]}`}>
+      <div className="agenda-poster">
+        <CoverImage event={event} />
+        <div className="poster-title">
+          <span>{event.category} / {event.host}</span>
+          <h3>{event.title}</h3>
+        </div>
+      </div>
+      <div className="agenda-copy">
+        <div className="poster-date">
+          <strong>{date.day}</strong>
+          <span>{date.month} / {date.weekday}</span>
+        </div>
+        <div>
+          <StatusPill label={displayStatus.label} tone={displayStatus.tone} />
+          <p><strong>{date.time}</strong> · {event.location}</p>
+          <small>{guestsCount}/{event.capacity} гостей</small>
+        </div>
+      </div>
+      <button className="primary-button wide" type="button" onClick={onSelect}>
+        ОТКРЫТЬ СОБЫТИЕ <span aria-hidden="true">→</span>
+      </button>
+    </section>
+  );
+}
+
 function EventCard({
   event,
   guestsCount,
@@ -337,20 +472,26 @@ function EventCard({
   isSelected: boolean;
   onSelect: () => void;
 }) {
+  const date = formatEventDateParts(event);
+  const displayStatus = eventStatus(event, guestsCount);
+
   return (
     <button className={isSelected ? 'event-card selected' : 'event-card'} type="button" onClick={onSelect}>
-      <CoverImage event={event} compact />
+      <div className={`event-date ${categoryClass[event.category]}`}>
+        <strong>{date.day}</strong>
+        <span>{date.month}</span>
+        <small>{date.weekday}</small>
+      </div>
       <div className="event-card-body">
         <div className="card-line">
-          <span className={`category-dot ${categoryClass[event.category]}`} />
-          <span>{event.category}</span>
-          {event.status === 'draft' && <span className="small-badge">Draft</span>}
+          <span>{date.time} / {event.category}</span>
+          <StatusPill label={displayStatus.label} tone={displayStatus.tone} />
         </div>
         <h3>{event.title}</h3>
-        <p>{formatTimeRange(event)}</p>
+        <p>{event.location} / {formatPrice(event.price)}</p>
         <div className="card-footer">
-          <span>{formatPrice(event.price)}</span>
-          <span>{guestsCount}/{event.capacity}</span>
+          <span>{guestsCount}/{event.capacity} ГОСТЕЙ</span>
+          <span aria-hidden="true">→</span>
         </div>
       </div>
     </button>
@@ -359,13 +500,17 @@ function EventCard({
 
 function EventDetail({
   event,
+  paymentProvider,
   tickets,
   onOpenTicket,
+  onPaymentProviderChange,
   onRegister,
 }: {
   event: EventItem;
+  paymentProvider: PaymentProvider;
   tickets: Ticket[];
   onOpenTicket: () => void;
+  onPaymentProviderChange: (provider: PaymentProvider) => void;
   onRegister: (payload: {
     eventId: string;
     guestName: string;
@@ -376,18 +521,25 @@ function EventDetail({
   const activeTickets = getEventTickets(tickets, event.id);
   const ownTicket = tickets.find((ticket) => ticket.eventId === event.id && ticket.guestName === 'Иван Терешин');
   const soldOut = activeTickets.length >= event.capacity;
-  const past = isPastEvent(event);
+  const phase = getEventPhase(event);
+  const registrationClosed = soldOut || isEventClosedForRegistration(event);
 
   return (
     <article className="detail-panel">
-      <CoverImage event={event} />
+      <div className="detail-poster">
+        <CoverImage event={event} />
+        <div className="detail-poster-copy">
+          <span>{formatEventDateParts(event).day} {formatEventDateParts(event).month} / {formatEventDateParts(event).time}</span>
+          <strong>{event.title}</strong>
+        </div>
+      </div>
       <div className="detail-content">
         <div className="detail-heading">
           <div>
-            <p className="meta-label">{event.host}</p>
-            <h2>{event.title}</h2>
+            <p className="meta-label">ПРОГРАММА / {event.host}</p>
+            <h2>ПРАКТИЧЕСКАЯ ИНФОРМАЦИЯ</h2>
           </div>
-          <StatusPill label={event.status === 'draft' ? 'Draft' : past ? 'Past' : 'Live'} tone={past ? 'neutral' : 'success'} />
+          <StatusPill label={eventPhaseLabel(phase)} tone={eventPhaseTone(phase)} />
         </div>
 
         <p className="description">{event.description}</p>
@@ -399,7 +551,20 @@ function EventDetail({
           <InfoTile label="Гости" value={`${activeTickets.length}/${event.capacity}`} detail="registered" />
         </div>
 
+        <div className="arrival-card">
+          <strong>КАК ПОПАСТЬ</strong>
+          <span>{event.address}</span>
+          <small>{phase === 'live' ? 'Двери открыты. Подготовьте билет до входа.' : 'Покажите City Pass сотруднику на входе.'}</small>
+        </div>
+
         <GuestStrip tickets={activeTickets} />
+
+        <PaymentPanel
+          event={event}
+          provider={paymentProvider}
+          registrationClosed={registrationClosed}
+          onProviderChange={onPaymentProviderChange}
+        />
 
         {ownTicket ? (
           <div className="inline-action">
@@ -412,20 +577,91 @@ function EventDetail({
             </button>
           </div>
         ) : (
-          <RegistrationForm event={event} disabled={soldOut || past} onRegister={onRegister} />
+          <RegistrationForm
+            event={event}
+            disabled={registrationClosed}
+            paymentProvider={paymentProvider}
+            onRegister={onRegister}
+          />
         )}
       </div>
     </article>
   );
 }
 
+function PaymentPanel({
+  event,
+  provider,
+  registrationClosed,
+  onProviderChange,
+}: {
+  event: EventItem;
+  provider: PaymentProvider;
+  registrationClosed: boolean;
+  onProviderChange: (provider: PaymentProvider) => void;
+}) {
+  const selected = paymentMethods[provider];
+  const isFree = event.price === 0;
+
+  return (
+    <section className="payment-panel">
+      <div className="payment-heading">
+        <div>
+          <span>Payment route</span>
+          <strong>{isFree ? 'Free RSVP' : formatPrice(event.price)}</strong>
+        </div>
+        <StatusPill
+          label={registrationClosed ? 'Closed' : isFree ? 'No payment' : 'Ready'}
+          tone={registrationClosed ? 'neutral' : 'success'}
+        />
+      </div>
+
+      {!isFree && (
+        <PaymentMethodPicker
+          provider={provider}
+          onProviderChange={onProviderChange}
+        />
+      )}
+
+      <p>{isFree ? 'Билет бесплатный. Backend все равно должен записать RSVP и Telegram user id.' : selected.note}</p>
+      <small>{isFree ? 'Production: проверка initData, rate limit, webhook события.' : selected.production}</small>
+    </section>
+  );
+}
+
+function PaymentMethodPicker({
+  provider,
+  onProviderChange,
+}: {
+  provider: PaymentProvider;
+  onProviderChange: (provider: PaymentProvider) => void;
+}) {
+  return (
+    <div className="payment-methods" role="group" aria-label="Payment provider">
+      {(Object.keys(paymentMethods) as PaymentProvider[]).map((method) => (
+        <button
+          className={provider === method ? 'payment-method active' : 'payment-method'}
+          key={method}
+          type="button"
+          onClick={() => onProviderChange(method)}
+        >
+          <strong>{paymentMethods[method].label}</strong>
+          <span>{method === 'stars' ? 'XTR' : method === 'sbp' ? 'QR/redirect' : 'Checkout'}</span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
 function RegistrationForm({
   disabled,
   event,
+  paymentProvider,
   onRegister,
 }: {
   disabled: boolean;
   event: EventItem;
+  paymentProvider: PaymentProvider;
   onRegister: (payload: {
     eventId: string;
     guestName: string;
@@ -451,7 +687,7 @@ function RegistrationForm({
     <form className="form-panel" onSubmit={submit}>
       <div className="form-title">
         <strong>RSVP</strong>
-        <span>{disabled ? 'Регистрация закрыта' : '1 минута до билета'}</span>
+        <span>{disabled ? 'Регистрация закрыта' : event.price > 0 ? paymentMethods[paymentProvider].label : '1 минута до билета'}</span>
       </div>
       <label>
         Имя
@@ -466,7 +702,7 @@ function RegistrationForm({
         <textarea value={answer} onChange={(input) => setAnswer(input.target.value)} rows={3} />
       </label>
       <button className="primary-button wide" disabled={disabled || loading} type="submit">
-        {loading ? 'Регистрируем...' : 'Зарегистрироваться'}
+        {loading ? 'Регистрируем...' : event.price > 0 ? 'Создать оплату и RSVP' : 'Зарегистрироваться'}
       </button>
     </form>
   );
@@ -496,17 +732,17 @@ function TicketsScreen({
     <section className="screen stack">
       <div className="screen-title">
         <div>
-          <h2>Мои билеты</h2>
-          <p>QR-like код, статус и адрес доступны без backend.</p>
+          <h2>МОИ CITY PASS</h2>
+          <p>Билет, статус входа и маршрут — в одном документе.</p>
         </div>
       </div>
 
       <div className="segmented">
         <button className={mode === 'upcoming' ? 'active' : ''} type="button" onClick={() => setMode('upcoming')}>
-          Будущие
+          ПРЕДСТОЯЩИЕ
         </button>
         <button className={mode === 'past' ? 'active' : ''} type="button" onClick={() => setMode('past')}>
-          Прошедшие
+          АРХИВ
         </button>
       </div>
 
@@ -544,25 +780,41 @@ function TicketsScreen({
 
 function TicketCard({ event, ticket }: { event: EventItem; ticket: Ticket }) {
   const [shared, setShared] = useState(false);
+  const date = formatEventDateParts(event);
+  const phase = getEventPhase(event);
 
   return (
     <article className="ticket-card">
+      <div className="ticket-stub">
+        <span>CITY PASS / ENTRY</span>
+        <strong>{date.day} {date.month}</strong>
+        <small>{date.time}</small>
+      </div>
       <div className="ticket-top">
         <div>
-          <p className="meta-label">Ticket</p>
+          <p className="meta-label">БИЛЕТ № {ticket.id.replace('tk-', '')}</p>
           <h2>{event.title}</h2>
         </div>
-        <StatusPill label={statusLabel(ticket.status)} tone={statusTone(ticket.status)} />
+        <div className="ticket-status-stack">
+          <StatusPill label={statusLabel(ticket.status)} tone={statusTone(ticket.status)} />
+          <StatusPill label={eventPhaseLabel(phase)} tone={eventPhaseTone(phase)} />
+        </div>
       </div>
 
       <div className="ticket-body">
         <QrCode token={ticket.token} />
         <div className="ticket-info">
-          <span>{ticket.guestName}</span>
+          <span>ВЛАДЕЛЕЦ</span>
+          <strong>{ticket.guestName}</strong>
+          <span>ТОКЕН ВХОДА</span>
           <strong>{ticket.token}</strong>
-          <small>{formatTimeRange(event)}</small>
-          <small>{event.address}</small>
         </div>
+      </div>
+
+      <div className="ticket-meta-grid">
+        <InfoTile label="ВХОД" value={ticket.status === 'checked-in' ? 'ПРОЙДЕН' : 'ГОТОВ'} detail={ticket.status === 'checked-in' ? 'Повторный вход заблокирован' : 'Покажите код сотруднику'} />
+        <InfoTile label="ТИП" value="STANDARD" detail={formatPrice(event.price)} />
+        <InfoTile label="АДРЕС" value={event.location} detail={event.address} />
       </div>
 
       <button
@@ -573,7 +825,7 @@ function TicketCard({ event, ticket }: { event: EventItem; ticket: Ticket }) {
           window.setTimeout(() => setShared(false), 1600);
         }}
       >
-        {shared ? 'Ссылка скопирована' : 'Share ticket'}
+        {shared ? 'ССЫЛКА СКОПИРОВАНА' : 'ПОДЕЛИТЬСЯ БИЛЕТОМ'}
       </button>
     </article>
   );
@@ -592,6 +844,13 @@ function CheckInScreen({
   const [notice, setNotice] = useState<{ message: string; tone: NoticeTone }>();
   const [loading, setLoading] = useState(false);
   const latestTickets = tickets.slice(0, 5);
+  const activeTickets = tickets.filter((ticket) => ticket.status !== 'cancelled');
+  const checkedIn = activeTickets.filter((ticket) => ticket.status === 'checked-in').length;
+  const matchedTicket = tickets.find((ticket) => {
+    const value = query.trim().toLowerCase();
+    return value && `${ticket.token} ${ticket.guestName} ${ticket.contact}`.toLowerCase().includes(value);
+  });
+  const matchedEvent = matchedTicket ? ticketEvent(events, matchedTicket) : undefined;
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -602,11 +861,25 @@ function CheckInScreen({
   };
 
   return (
-    <section className="screen stack">
+    <section className="screen stack checkin-screen">
       <div className="screen-title">
         <div>
-          <h2>Check-in</h2>
-          <p>Ручной поиск по имени, контакту или токену. Повторный вход блокируется.</p>
+          <p className="meta-label">ВХОД / OPERATION MODE</p>
+          <h2>CHECK-IN</h2>
+          <p>Токен, имя или контакт. Вердикт должен читаться с расстояния.</p>
+        </div>
+      </div>
+
+      <div className="gate-summary">
+        <div>
+          <span>В ЗАЛЕ</span>
+          <strong>{checkedIn}/{activeTickets.length}</strong>
+          <small>ИЗ {activeTickets.length} ГОСТЕЙ</small>
+        </div>
+        <div>
+          <span>ПОВТОРНЫЙ ВХОД</span>
+          <strong>BLOCK</strong>
+          <small>ПРИЧИНА НА ЭКРАНЕ</small>
         </div>
       </div>
 
@@ -616,10 +889,10 @@ function CheckInScreen({
           <span />
           <span />
           <span />
-          <strong>SCAN</strong>
+          <strong>READY / 01</strong>
         </div>
         <label>
-          Токен или гость
+          ТОКЕН, ИМЯ ИЛИ КОНТАКТ
           <input
             placeholder="Например EVT-AI-1008 или Анна"
             value={query}
@@ -627,13 +900,20 @@ function CheckInScreen({
           />
         </label>
         <button className="primary-button wide" disabled={loading} type="submit">
-          {loading ? 'Проверяем...' : 'Отметить вход'}
+          {loading ? 'ПРОВЕРЯЕМ...' : 'ПРОВЕРИТЬ БИЛЕТ'}
         </button>
-        {notice && <div className={`notice ${notice.tone}`}>{notice.message}</div>}
+        {notice && (
+          <div className={`gate-verdict ${notice.tone}`} role="status">
+            <span>{notice.tone === 'success' ? 'ВХОД РАЗРЕШЁН' : notice.tone === 'warning' ? 'ПОВТОРНЫЙ ВХОД' : 'ВХОД ЗАКРЫТ'}</span>
+            <strong>{matchedTicket?.guestName ?? 'БИЛЕТ НЕ НАЙДЕН'}</strong>
+            <small>{matchedEvent?.title ?? notice.message}</small>
+            <b>{notice.message}</b>
+          </div>
+        )}
       </form>
 
       <div className="quick-list">
-        <h3>Последние билеты</h3>
+        <h3>ОЧЕРЕДЬ / БЫСТРЫЙ ДОСТУП</h3>
         {latestTickets.map((ticket) => {
           const event = ticketEvent(events, ticket);
           return (
@@ -653,12 +933,14 @@ function OrganizerScreen({
   appState,
   selectedEvent,
   onCreateDraft,
+  onReset,
   onSelectEvent,
   onStatusChange,
 }: {
   appState: AppState;
   selectedEvent?: EventItem;
   onCreateDraft: (title: string) => Promise<void>;
+  onReset: () => void;
   onSelectEvent: (eventId: string) => void;
   onStatusChange: (ticketId: string, status: TicketStatus) => Promise<void>;
 }) {
@@ -685,18 +967,22 @@ function OrganizerScreen({
   };
 
   return (
-    <section className="screen stack">
+    <section className="screen stack organizer-screen">
       <div className="screen-title">
         <div>
-          <h2>Организатор</h2>
-          <p>Гости, статистика, статусы и черновик события.</p>
+          <p className="meta-label">OPERATIONS CONSOLE</p>
+          <h2>ОРГАНИЗАТОР</h2>
+          <p>Гости, пропускная способность и ручное управление статусами.</p>
         </div>
+        <button className="ghost-button operational-reset" type="button" onClick={onReset}>
+          СБРОС ДЕМО
+        </button>
       </div>
 
       <div className="stats-grid">
-        <InfoTile label="Events" value={String(totalStats.events)} />
-        <InfoTile label="Registered" value={String(totalStats.registered)} />
-        <InfoTile label="Checked-in" value={String(totalStats.checkedIn)} />
+        <InfoTile label="СОБЫТИЯ" value={String(totalStats.events).padStart(2, '0')} />
+        <InfoTile label="ГОСТИ" value={String(totalStats.registered).padStart(2, '0')} />
+        <InfoTile label="ВОШЛИ" value={String(totalStats.checkedIn).padStart(2, '0')} />
       </div>
 
       <form className="draft-form" onSubmit={create}>
@@ -786,6 +1072,61 @@ function GuestRow({
   );
 }
 
+function SettingsScreen({
+  paymentProvider,
+  onPaymentProviderChange,
+}: {
+  paymentProvider: PaymentProvider;
+  onPaymentProviderChange: (provider: PaymentProvider) => void;
+}) {
+  const checklist = [
+    ['Telegram auth', 'Validate initData on backend before ticket, check-in and organizer actions.'],
+    ['Payments', 'Create invoice/payment session only on server, never in the Mini App client.'],
+    ['Receipts', 'For YooKassa/SBP add receipt data, webhook signature checks and idempotence keys.'],
+    ['Operations', 'Atomic check-in, organizer roles, audit log, refunds and monitoring.'],
+  ];
+
+  return (
+    <section className="screen stack settings-screen">
+      <div className="screen-title">
+        <div>
+          <h2>Settings</h2>
+          <p>Production режим, оплата и безопасные backend-контуры.</p>
+        </div>
+      </div>
+
+      <section className="settings-panel">
+        <div className="payment-heading">
+          <div>
+            <span>Default payment</span>
+            <strong>{paymentMethods[paymentProvider].label}</strong>
+          </div>
+          <StatusPill label="Demo ready" tone="success" />
+        </div>
+        <PaymentMethodPicker provider={paymentProvider} onProviderChange={onPaymentProviderChange} />
+        <p>{paymentMethods[paymentProvider].production}</p>
+      </section>
+
+      <section className="settings-panel">
+        <div className="payment-heading">
+          <div>
+            <span>Production checklist</span>
+            <strong>Before launch</strong>
+          </div>
+        </div>
+        <div className="settings-list">
+          {checklist.map(([title, text]) => (
+            <article className="settings-row" key={title}>
+              <strong>{title}</strong>
+              <span>{text}</span>
+            </article>
+          ))}
+        </div>
+      </section>
+    </section>
+  );
+}
+
 function CoverImage({ compact = false, event }: { compact?: boolean; event: EventItem }) {
   const [loaded, setLoaded] = useState(true);
 
@@ -825,7 +1166,7 @@ function InfoTile({ detail, label, value }: { detail?: string; label: string; va
   );
 }
 
-function StatusPill({ label, tone }: { label: string; tone: 'neutral' | 'success' | 'danger' }) {
+function StatusPill({ label, tone }: { label: string; tone: StatusTone }) {
   return <span className={`status-pill ${tone}`}>{label}</span>;
 }
 

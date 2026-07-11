@@ -33,7 +33,7 @@ export const seedEvents: EventItem[] = [
       'Вечер для продуктовых команд: короткие доклады, демо-столы и нетворкинг без длинных презентаций.',
     host: 'Moscow Builders Club',
     question: 'Какой AI-продукт вы сейчас собираете или изучаете?',
-    status: 'published',
+    status: 'live',
   },
   {
     id: 'ev-design',
@@ -67,7 +67,7 @@ export const seedEvents: EventItem[] = [
       'Небольшой вечер с винилом, живым сетом и спокойной зоной для общения после рабочей недели.',
     host: 'Soft Club',
     question: 'Кого вы хотите взять с собой?',
-    status: 'published',
+    status: 'canceled',
   },
   {
     id: 'ev-breakfast',
@@ -100,7 +100,7 @@ export const seedEvents: EventItem[] = [
     description: 'Прошедшая встреча про комьюнити, модерацию и работу с локальными участниками.',
     host: 'Telegram Local',
     question: 'Какая роль у вас в комьюнити?',
-    status: 'published',
+    status: 'ended',
   },
 ];
 
