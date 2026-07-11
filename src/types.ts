@@ -1,10 +1,10 @@
 export type Category = 'Tech' | 'Design' | 'Music' | 'Breakfast';
 
-export type EventStatus = 'published' | 'draft';
+export type EventStatus = 'published' | 'draft' | 'live' | 'ended' | 'canceled';
 
 export type TicketStatus = 'registered' | 'checked-in' | 'cancelled';
 
-export type AppTab = 'events' | 'tickets' | 'checkin' | 'organizer';
+export type AppTab = 'events' | 'tickets' | 'checkin' | 'organizer' | 'settings';
 
 export type EventItem = {
   id: string;

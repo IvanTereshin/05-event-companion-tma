@@ -1,0 +1,17 @@
+services:
+  app:
+    build: .
+    container_name: demo-tma-event-companion
+    restart: unless-stopped
+    networks:
+      - web
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.tma-event-companion.rule=Host(`tma-event-companion.ivantereshin-test.store`)
+      - traefik.http.routers.tma-event-companion.entrypoints=websecure
+      - traefik.http.routers.tma-event-companion.tls.certresolver=le
+      - traefik.http.services.tma-event-companion.loadbalancer.server.port=80
+
+networks:
+  web:
+    external: true

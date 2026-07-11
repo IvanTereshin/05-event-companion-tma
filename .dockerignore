@@ -1,0 +1,9 @@
+node_modules
+dist
+.git
+.DS_Store
+npm-debug.log*
+Dockerfile
+docker-compose.yml
+CUSTOMER_REVIEW.md
+IMPROVEMENT_PLAN.md
